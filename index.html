@@ -30,6 +30,7 @@ main{max-width:1240px;padding-top:24px}.panel{border-radius:16px;box-shadow:0 6p
 .lookup-results h4{margin:0 0 3px;line-height:1.35}.lookup-results li{padding:10px 12px}#lookup-none{margin-top:10px}#lookup-edit{margin:3px 0;font-size:.85rem}body:has(#reference-view:not([hidden]))>header{padding-block:12px}body:has(#reference-view:not([hidden]))>header h1{font-size:1.45rem;margin:0}body:has(#reference-view:not([hidden]))>header p:last-child{display:none}
 .evidence-links{display:flex;flex-wrap:wrap;gap:6px 16px;margin:6px 0 10px}.evidence-links a,.source-citation-link{font-weight:620;font-size:.92rem;overflow-wrap:anywhere;text-underline-offset:3px}.source-citation-link{display:inline-block;margin-left:.45em}.evidence-links[hidden]{display:none}#evidence-scope{font-size:.92rem;margin:5px 0}#manual-url-error{color:#8e3233}#source-passage-card .evidence-links{margin-bottom:0}
 #context-text .active-phrase,#full-text .active-phrase{background:#fff0bd;color:#213744}#manuscript-passage-card:has(#passage-context[open]) #loaded-passage,.focus-workspace section:has(>#full-reader[open]) #loaded-passage{display:none}.focus-actions #focus-reject{font-size:.87rem} 
+#occurrence-label{min-width:0}#occurrence{width:100%;min-width:0;text-overflow:ellipsis}
 </style></head>
 <body>
 <header><p class="overline">Grupo E · Debate 3</p><h1>Revisión de citas</h1><p>Gestiona las citas de un manuscrito, revisa su evidencia y registra la decisión editorial.</p></header>
@@ -535,32 +536,86 @@ function pdfPageLines(items) {
   return lines;
 }
 
+const documentHeadings=[
+  [/^(?:abstract|resumen|summary)$/i,'Resumen'],
+  [/^(?:introduction|introducción)$/i,'Introducción'],
+  [/^(?:background|antecedentes)$/i,'Antecedentes'],
+  [/^(?:methods?(?: and materials)?|materials and methods|metodolog[ií]a|métodos(?: y materiales)?|materiales? y métodos|patients and methods)$/i,'Métodos'],
+  [/^(?:results?|resultados)$/i,'Resultados'],
+  [/^(?:discussion|discusión)$/i,'Discusión'],
+  [/^(?:conclusions?|conclusiones?)$/i,'Conclusiones']
+];
+
+function documentHeading(text){
+  const title=text.replace(/^\d+(?:\.\d+)*[.)]?\s+/,'').replace(/:\s*$/,'').trim();
+  return documentHeadings.find(([pattern])=>pattern.test(title))?.[1]??'';
+}
+
+function firstPageByline(text){
+  const marks=/\[\s*\d+(?:\s*[,;–-]\s*\d+)*\s*\][*†‡]?/g;
+  const name=/^(?:(?:\p{Lu}[\p{L}’'‐-]+|\p{Lu}\.)\s+){0,5}\p{Lu}[\p{L}’'‐-]+$/u;
+  if(![...text.matchAll(marks)].length) return false;
+  const authors=text.split(/\s*(?:;|&|,\s*(?=\p{Lu}[\p{Ll}]+\s+\p{Lu})|\b(?:and|y)\b)\s*/u);
+  const credentials=/^(?:[\s,]*(?:PhD|MD|MSc|MPhil|MPH|DDS|MBA|DO|RN|MBBS|BSc|MA|MS|FACS|FRCS)\b)*[\s,.]*$/i;
+  return authors.every(part=>{
+    const author=part.split(marks);
+    return author.length===1 ? credentials.test(part) : author.length===2&&name.test(author[0].trim())&&credentials.test(author[1]);
+  });
+}
+
 function pdfParagraphs(pages) {
   const paragraphs=[];
   const toCitationDigits=value=>value.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:\s*[,–-]\s*[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*/g, match=>
     ' ['+match.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g,digit=>String('⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(digit)))+']');
+  const locations=[];
   let bibliography=false;
-  for (const page of pages) {
+  let section='';
+  for (const [pageIndex,items] of pages.entries()) {
+    const lines=pdfPageLines(items);
+    const abstract=pageIndex===0?lines.findIndex(line=>documentHeading(line.text)==='Resumen'):-1;
     let block='';
     let previous=null;
-    for (const line of pdfPageLines(page)) {
+    let frontMatter=false;
+    const flush=()=>{
+      if(!block) return;
+      const byline=pageIndex===0&&!section&&firstPageByline(block);
+      paragraphs.push(block);
+      locations.push({page:pageIndex+1,section,frontMatter:frontMatter||byline});
+      block='';
+    };
+    for (const [lineIndex,line] of lines.entries()) {
       const text=toCitationDigits(line.text).trim();
       const heading=/^(?:\d+(?:\.\d+)*[.)]?\s+)?(?:referencias(?: bibliográficas)?|bibliografía|references)\s*:?$/i.test(text);
       if (heading) {
-        if (block) paragraphs.push(block);
-        paragraphs.push('Referencias'); block='';previous=null;bibliography=true;continue;
+        flush();
+        paragraphs.push('Referencias');
+        locations.push({page:pageIndex+1,section:'Referencias',frontMatter:false});
+        previous=null;bibliography=true;continue;
       }
+      const title=bibliography?'':documentHeading(text);
+      if(title){
+        flush();
+        section=title;
+        frontMatter=false;
+        block=text;
+        flush();
+        previous=null;
+        continue;
+      }
+      const inFrontMatter=lineIndex<abstract || (pageIndex===0 && /^\d{1,2}\s*$/.test(previous?.text??'') &&
+        /^(?:\p{Lu}[\p{L}’']+\s+){0,8}(?:university|universit[éyà]|universidad|institute|instituto|department|hospital|college|library)/i.test(text));
       const bibEntry=bibliography && /^(?:\[\d+\]|\d+[.)])\s+/.test(text);
       const shortHeading=text.length<62 && previous && Math.abs(line.y-previous.y)>previous.font*1.65;
       const newBlock=previous && (line.y>=previous.y || Math.abs(line.x-previous.x)>previous.font*1.6 || Math.abs(line.y-previous.y)>previous.font*1.65 || Math.abs(line.font-previous.font)>2.5);
-      if (block && (bibEntry || (!bibliography && (newBlock||shortHeading)))) {paragraphs.push(block);block='';}
+      if (block && (bibEntry || (!bibliography && (newBlock||shortHeading||lineIndex===abstract)))) flush();
+      if(!block) frontMatter=inFrontMatter;
       if (block.endsWith('-') && /^[a-záéíóúñ]/.test(text)) block=block.slice(0,-1)+text;
       else block+=(block?' ':'')+text;
       previous=line;
     }
-    if (block) paragraphs.push(block);
+    flush();
   }
-  return paragraphs;
+  return {paragraphs,locations};
 }
 
 async function readPdf(buffer) {
@@ -575,9 +630,9 @@ async function readPdf(buffer) {
       try {pages.push((await page.getTextContent()).items);}
       finally {page.cleanup();}
     }
-    const paragraphs=pdfParagraphs(pages);
+    const {paragraphs,locations}=pdfParagraphs(pages);
     if (!paragraphs.length) throw Error('El PDF no contiene texto seleccionable. Los PDF escaneados requieren OCR.');
-    return {paragraphs,pageCount:pdf.numPages};
+    return {paragraphs,locations,pageCount:pdf.numPages};
   } catch(error) {
     if(error.name==='PasswordException') throw new Error('El PDF está protegido con contraseña. Guarda una copia desbloqueada para revisarla.');
     if(error.name==='InvalidPDFException') throw new Error('El PDF no se pudo abrir. Comprueba que se descarga y se abre correctamente.');
@@ -734,7 +789,7 @@ function referenceMentions(paragraph) {
   return mentions;
 }
 
-function parseManuscript(paragraphs) {
+function parseManuscript(paragraphs,locations=[]) {
   const bibliography = paragraphs.findIndex(text=>/^(?:referencias(?: bibliográficas)?|bibliografía|references)\s*:?$/i.test(text));
   const body = bibliography < 0 ? paragraphs : paragraphs.slice(0,bibliography);
   const references = new Map();
@@ -751,9 +806,11 @@ function parseManuscript(paragraphs) {
     }
   }
   body.forEach((text,index) => {
+    const location=locations[index];
+    if(location?.frontMatter) return;
     for (const {id,...mention} of referenceMentions(text)) {
       if (!references.has(id)) references.set(id,{id,text:'',occurrences:[]});
-      references.get(id).occurrences.push({...mention,index});
+      references.get(id).occurrences.push({...mention,index,page:location?.page,section:location?.section});
     }
   });
   return [...references.values()];
@@ -888,6 +945,27 @@ function showOccurrence() {
   }
 }
 
+function mentionLocation(mention,paragraphLabel){
+  const {page,section,index}=mention;
+  return page?['Pág. '+page,section].filter(Boolean).join(' · '):paragraphLabel+' '+(index+1);
+}
+
+function mentionPreview(mention){
+  const text=mention.text.replace(/\s+/g,' ').replace(/[.!?]$/,'');
+  const marker=mention.marker.replace(/\s+/g,' ');
+  const position=text.indexOf(marker);
+  const limit=34;
+  if(position<0||text.length<=limit) return text;
+  const markerEnd=position+marker.length;
+  let start=Math.max(0,markerEnd-limit);
+  if(start&&text[start-1]!==' '){
+    const space=text.indexOf(' ',start);
+    if(space>=0&&space<position) start=space+1;
+  }
+  const end=Math.min(text.length,Math.max(markerEnd,start+limit));
+  return (start?'…':'')+text.slice(start,end).trim()+(end<text.length?'…':'');
+}
+
 function showCitation(citation, preserveOccurrence=false) {
   activeCitation=citation;
   setReferenceMode(true);
@@ -897,7 +975,8 @@ function showCitation(citation, preserveOccurrence=false) {
   const select=docUi('occurrence');
   const previousOccurrence=select.value;
   select.replaceChildren(...citation.occurrences.map((entry,index)=>{
-    const option=node('option','Párrafo '+(entry.index+1)+(citation.occurrences.filter(other=>other.index===entry.index).length>1?' · mención '+(index+1):''));
+    const option=node('option',mentionLocation(entry,'Párrafo')+' · «'+mentionPreview(entry)+'»');
+    option.title=entry.text;
     option.value=String(index);
     return option;
   }));
@@ -933,9 +1012,9 @@ function showCitation(citation, preserveOccurrence=false) {
   docUi('inventory-title').focus?.();
 }
 
-function loadParagraphs(paragraphs,name,pageCount,onlyCitation) {
+function loadParagraphs(paragraphs,name,pageCount,onlyCitation,locations) {
   if (!paragraphs.length) throw Error('El manuscrito no contiene texto legible.');
-  const references=parseManuscript(paragraphs);
+  const references=parseManuscript(paragraphs,locations);
   loadedDoc={paragraphs,citations:onlyCitation?references.filter(c=>c.id===onlyCitation):references};
   activeCitation=null;
   expandedLanes.clear();
@@ -980,7 +1059,7 @@ docUi('manuscript').addEventListener('change',async event=>{
     const result=/\.pdf$/i.test(file.name)
       ? await readPdf(content)
       : {paragraphs:/\.docx$/i.test(file.name) ? wordParagraphs(await wordXml(content)) : textParagraphs(decoder.decode(content))};
-    if(request===requestNumber) loadParagraphs(result.paragraphs,file.name,result.pageCount);
+    if(request===requestNumber) loadParagraphs(result.paragraphs,file.name,result.pageCount,undefined,result.locations);
   } catch(error) {
     if(request===requestNumber) docUi('load-status').textContent=error.message;
   }
@@ -1492,7 +1571,7 @@ function getRejectionReasons(links) {
       const candidates=citationRows.filter(row=>fields.group===row.group&&fields.population===row.population&&fields.metric===row.metric);
       if(candidates.length===1&&candidates[0].reported!==Number(fields.rate)) {
         const row=candidates[0];
-        const message=prefix+', párrafo '+(occurrence.index+1)+'. El manuscrito indica '+fields.rate+' % para '+fields.group+'. La fuente publicada indica '+row.reported+' % ('+row.location+').';
+        const message=prefix+', '+mentionLocation(occurrence,'párrafo')+'. El manuscrito indica '+fields.rate+' % para '+fields.group+'. La fuente publicada indica '+row.reported+' % ('+row.location+').';
         links.set(message,tableSource(row));reasons.push(message);
         specific=true;
       }
